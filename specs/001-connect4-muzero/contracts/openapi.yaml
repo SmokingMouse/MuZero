@@ -1,0 +1,184 @@
+openapi: 3.0.3
+info:
+  title: Connect4 MuZero Training API
+  version: 0.2.0
+  description: REST-style API contract for training, evaluation, and run control.
+servers:
+  - url: http://localhost:8000
+paths:
+  /runs/train:
+    post:
+      summary: Start a training run
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TrainingRequest"
+      responses:
+        "202":
+          description: Training run accepted
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RunStatus"
+  /runs/{run_id}:
+    get:
+      summary: Get run status and summary
+      parameters:
+        - name: run_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Run status
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RunStatus"
+  /runs/{run_id}/stop:
+    post:
+      summary: Stop a training run
+      parameters:
+        - name: run_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Run stopped
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RunStatus"
+  /runs/{run_id}/resume:
+    post:
+      summary: Resume a training run
+      parameters:
+        - name: run_id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ResumeRequest"
+      responses:
+        "202":
+          description: Run resumed
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RunStatus"
+  /runs/{run_id}/evaluate:
+    post:
+      summary: Evaluate a checkpoint against a baseline
+      parameters:
+        - name: run_id
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/EvaluateRequest"
+      responses:
+        "200":
+          description: Evaluation results
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/EvaluationResult"
+components:
+  schemas:
+    TrainingRequest:
+      type: object
+      required: [config, seed]
+      properties:
+        config:
+          $ref: "#/components/schemas/TrainingConfig"
+        seed:
+          type: integer
+    ResumeRequest:
+      type: object
+      required: [checkpoint_path]
+      properties:
+        checkpoint_path:
+          type: string
+    EvaluateRequest:
+      type: object
+      required: [checkpoint_path, games, baseline]
+      properties:
+        checkpoint_path:
+          type: string
+        games:
+          type: integer
+          minimum: 1
+        baseline:
+          type: string
+          enum: [random, greedy]
+    TrainingConfig:
+      type: object
+      required:
+        - board_size
+        - self_play_games
+        - training_steps
+        - checkpoint_interval
+        - mcts_simulations
+      properties:
+        board_size:
+          type: string
+          enum: ["7x7"]
+        self_play_games:
+          type: integer
+          minimum: 1
+        training_steps:
+          type: integer
+          minimum: 1
+        checkpoint_interval:
+          type: integer
+          minimum: 1
+        mcts_simulations:
+          type: integer
+          minimum: 1
+    RunStatus:
+      type: object
+      required: [run_id, status, metrics_path]
+      properties:
+        run_id:
+          type: string
+        status:
+          type: string
+          enum: [running, stopped, completed, failed]
+        metrics_path:
+          type: string
+        latest_checkpoint_path:
+          type: string
+    EvaluationResult:
+      type: object
+      required: [run_id, games, wins, draws, losses, baseline]
+      properties:
+        run_id:
+          type: string
+        games:
+          type: integer
+        wins:
+          type: integer
+        draws:
+          type: integer
+        losses:
+          type: integer
+        baseline:
+          type: string
+          enum: [random, greedy]
+        summary_path:
+          type: string
