@@ -23,6 +23,7 @@ class TrainingConfig:
     c_puct: float = 1.25
     dirichlet_alpha: float = 0.3
     dirichlet_fraction: float = 0.25
+    discount: float = 1.0
     seed: int = 0
     run_name: str = "default"
     tensorboard_log_dir: str = "tensorboard"
@@ -48,6 +49,7 @@ class MCTSConfig:
     c_puct: float
     dirichlet_alpha: float
     dirichlet_fraction: float
+    discount: float
 
 
 def build_mcts_config(config: TrainingConfig) -> MCTSConfig:
@@ -56,6 +58,7 @@ def build_mcts_config(config: TrainingConfig) -> MCTSConfig:
         c_puct=config.c_puct,
         dirichlet_alpha=config.dirichlet_alpha,
         dirichlet_fraction=config.dirichlet_fraction,
+        discount=config.discount,
     )
 
 

@@ -41,52 +41,58 @@ def train_steps(
 
     for offset in range(steps):
         step = start_step + offset
-        batch = buffer.sample_sequences(config.batch_size, config.unroll_steps, rng)
+        batch = buffer.sample_sequences(config.batch_size, config.unroll_steps+1, rng)
         optimizer.zero_grad()
         latent, policy_logits, values = network.initial_inference(batch.states)
         log_probs = torch.log_softmax(policy_logits, dim=-1)
-        policy_loss = -(batch.policy_targets[:, 0] * log_probs).sum(dim=-1).mean()
-        value_loss = torch.mean((values.squeeze(-1) - batch.value_targets[:, 0]) ** 2)
-        reward_loss = torch.tensor(0.0, dtype=torch.float32)
-        recon_loss = torch.tensor(0.0, dtype=torch.float32)
+        policy_loss = -(batch.policy_targets[:, 0] * log_probs).sum(dim=-1)
+        value_loss = (values.squeeze(-1) - batch.value_targets[:, 0]) ** 2
+        # reward_loss = torch.tensor(0.0, dtype=torch.float32)
+        reward_loss = torch.zeros_like(value_loss)
+        # recon_loss = torch.tensor(0.0, dtype=torch.float32)
 
         for unroll_idx in range(config.unroll_steps):
-            recon_logits = network.decode(latent.detach())
-            recon_loss = recon_loss + F.binary_cross_entropy_with_logits(
-                recon_logits,
-                batch.state_targets[:, unroll_idx],
-            )
+            current_mask = batch.masks[:, unroll_idx+1]
 
             latent, reward_pred, policy_logits, values = network.recurrent_inference(
                 latent,
                 batch.actions[:, unroll_idx, :],
             )
-            reward_loss = reward_loss + torch.mean(
-                (reward_pred.squeeze(-1) - batch.reward_targets[:, unroll_idx]) ** 2
-            )
-            if unroll_idx + 1 < config.unroll_steps:
-                log_probs = torch.log_softmax(policy_logits, dim=-1)
-                policy_loss = policy_loss + (-(batch.policy_targets[:, unroll_idx + 1] * log_probs).sum(dim=-1).mean())
-                value_loss = value_loss + torch.mean(
-                    (values.squeeze(-1) - batch.value_targets[:, unroll_idx + 1]) ** 2
-                )
+            # reward_loss = reward_loss + torch.mean(
+                # (reward_pred.squeeze(-1) - batch.reward_targets[:, unroll_idx]) ** 2
+            # )
+            current_reward_loss = (reward_pred.squeeze(-1) - batch.reward_targets[:, unroll_idx]) ** 2
+            reward_loss += current_reward_loss * current_mask
 
-        policy_loss = policy_loss / config.unroll_steps
-        value_loss = value_loss / config.unroll_steps
-        reward_loss = reward_loss / config.unroll_steps
-        recon_loss = recon_loss / config.unroll_steps
+
+            log_probs = torch.log_softmax(policy_logits, dim=-1)
+            # Policy
+            curr_policy_loss = -(batch.policy_targets[:, unroll_idx + 1] * log_probs).sum(dim=-1)
+            policy_loss += curr_policy_loss * current_mask
+            
+            # Value
+            curr_value_loss = (values.squeeze(-1) - batch.value_targets[:, unroll_idx + 1]) ** 2
+            value_loss += curr_value_loss * current_mask
+
+        policy_loss = policy_loss.mean(-1) / config.unroll_steps
+        value_loss = value_loss.mean(-1) / config.unroll_steps
+        reward_loss = reward_loss.mean(-1) / config.unroll_steps
+        # recon_loss = recon_loss / config.unroll_steps
         loss = policy_loss + value_loss + reward_loss
         loss.backward()
+
+        total_norm = torch.nn.utils.clip_grad_norm_(network.parameters(), 5.0)
+
         optimizer.step()
         decoder_optimizer.zero_grad()
-        recon_loss.backward()
+        # recon_loss.backward()
         decoder_optimizer.step()
 
         totals["loss"] += float(loss.item())
         totals["policy_loss"] += float(policy_loss.item())
         totals["value_loss"] += float(value_loss.item())
         totals["reward_loss"] += float(reward_loss.item())
-        totals["recon_loss"] += float(recon_loss.item())
+        # totals["recon_loss"] += float(recon_loss.item())
 
         metrics.log_event(
             MetricEvent(
@@ -95,7 +101,7 @@ def train_steps(
                 policy_loss=float(policy_loss.item()),
                 value_loss=float(value_loss.item()),
                 reward_loss=float(reward_loss.item()),
-                recon_loss=float(recon_loss.item()),
+                # recon_loss=float(recon_loss.item()),
             )
         )
         tensorboard.log_scalars(
@@ -104,7 +110,8 @@ def train_steps(
                 "loss/policy": float(policy_loss.item()),
                 "loss/value": float(value_loss.item()),
                 "loss/reward": float(reward_loss.item()),
-                "loss/reconstruction": float(recon_loss.item()),
+                "grad/total_norm": float(total_norm.item())
+                # "loss/reconstruction": float(recon_loss.item()),
             },
             step=step + 1,
         )

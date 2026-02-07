@@ -1,0 +1,8 @@
+runs/*
+*.egg-info
+src/muzero/__pycache__/*
+src/muzero/cli/__pycache__/
+src/muzero/games/__pycache__/
+src/muzero/orchestration/__pycache__/
+src/muzero/storage/__pycache__/
+train.log

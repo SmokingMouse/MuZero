@@ -10,12 +10,12 @@ from muzero.config import MCTSConfig
 from muzero.games.connect4 import Connect4Game, GameState
 from muzero.network import MuZeroNetwork
 
-
 @dataclass
 class SearchNode:
     prior: float
-    state: GameState
     latent: torch.Tensor
+    # [CHANGE] state 不再是必须的，因为隐空间节点没有真实 State
+    state: Optional[GameState] = None  
     reward: float = 0.0
     visit_count: int = 0
     value_sum: float = 0.0
@@ -27,12 +27,10 @@ class SearchNode:
             return 0.0
         return self.value_sum / self.visit_count
 
-
 @dataclass
 class SearchResult:
     action: int
     policy: np.ndarray
-
 
 def run_mcts(
     game: Connect4Game,
@@ -42,13 +40,20 @@ def run_mcts(
     rng: np.random.Generator,
     add_dirichlet_noise: bool = True,
 ) -> SearchResult:
+    # 1. 初始推理 (Root) - 这里依然需要真实 State 来启动
     observation = torch.from_numpy(game.encode(root_state)).unsqueeze(0).float()
     latent, policy_logits, value = network.initial_inference(observation)
+    
     policy = torch.softmax(policy_logits, dim=-1).detach().cpu().numpy()[0]
+    
+    # Root 处我们依然知道规则，所以可以 mask
     legal_moves = game.legal_moves(root_state)
     policy = _mask_policy(policy, legal_moves)
 
+    # [CHANGE] Root 节点包含 state，但后续子节点将不再包含
     root = SearchNode(prior=1.0, state=root_state, latent=latent)
+    
+    # Root 扩展
     _expand_root(root, policy, legal_moves, config, rng, add_dirichlet_noise)
 
     for _ in range(config.simulations_per_move):
@@ -56,24 +61,29 @@ def run_mcts(
         search_path = [node]
         actions = []
 
+        # --- SELECTION ---
         while node.children:
             action, node = _select_child(node, config)
             actions.append(action)
             search_path.append(node)
 
+        # --- EXPANSION ---
         parent = search_path[-2]
         action = actions[-1] if actions else None
+        
         if action is not None:
-            value_leaf = _expand_node(game, network, parent, action, node)
+            # [CHANGE] 移除 game 参数，不再传入真实游戏环境
+            value_leaf = _expand_node(network, parent, action, node)
         else:
             value_leaf = float(value.cpu().numpy()[0])
 
-        _backpropagate(search_path, value_leaf)
+        # --- BACKPROPAGATION ---
+        _backpropagate(search_path, value_leaf, config.discount)
 
+    # 生成最终动作
     action = _select_action(root, rng)
     policy_target = _visit_count_policy(root, game.legal_moves(root_state))
     return SearchResult(action=action, policy=policy_target)
-
 
 def _expand_root(
     root: SearchNode,
@@ -91,52 +101,74 @@ def _expand_root(
                 priors[move] * (1.0 - config.dirichlet_fraction)
                 + noise[idx] * config.dirichlet_fraction
             )
+    # Root 的孩子节点依然没有 latent (等待被 expand 时计算)，但我们可以初始化结构
     for move in legal_moves:
-        root.children[move] = SearchNode(prior=float(priors[move]), state=root.state, latent=root.latent)
-
+        # [CHANGE] 子节点不再持有 state
+        root.children[move] = SearchNode(prior=float(priors[move]), state=None, latent=root.latent)
 
 def _expand_node(
-    game: Connect4Game,
+    # [CHANGE] 移除了 game: Connect4Game 参数
     network: MuZeroNetwork,
     parent: SearchNode,
     action: int,
     node: SearchNode,
 ) -> float:
-    next_state = game.apply_move(parent.state, action)
+    """
+    MuZero 核心修改：完全在隐空间进行推演
+    """
+    # 1. 准备动作 Tensor
     action_tensor = network.action_to_tensor(action)
-    latent, reward, policy_logits, value = network.recurrent_inference(parent.latent, action_tensor)
+    
+    # 2. [CHANGE] 调用 动力学网络 (Dynamics Function)
+    # 输入: 父节点隐状态 + 动作
+    # 输出: 下一个隐状态, 预测奖励, 策略Logits, 预测价值
+    next_latent, pred_reward, policy_logits, pred_value = network.recurrent_inference(
+        parent.latent, action_tensor
+    )
+    
+    # 3. [CHANGE] 更新当前节点信息
+    # 我们不再知道 next_state，也不再检查 terminal
+    node.latent = next_latent
+    
+    # [CHANGE] 使用网络预测的 Reward，而不是环境给的 Reward
+    node.reward = float(pred_reward.squeeze(0).item()) 
+
+    # 4. 处理 Policy
     policy = torch.softmax(policy_logits, dim=-1).detach().cpu().numpy()[0]
-    if next_state.terminal:
-        node.state = next_state
-        node.latent = latent
-        node.reward = float(reward.squeeze(0).item())
-        return game.outcome_value(next_state.winner, next_state.current_player)
 
-    legal_moves = game.legal_moves(next_state)
-    policy = _mask_policy(policy, legal_moves)
+    # [CHANGE] 关键点：在隐空间我们不知道 Legal Moves。
+    # 标准 MuZero 做法：不 Mask (假设所有动作在隐空间都是合法的)，让网络自己学会在非法动作上输出低概率。
+    # 或者：如果你所有的动作空间都是固定的（比如棋盘大小固定），则遍历所有动作。
+    action_space_size = len(policy) 
+    all_moves = list(range(action_space_size))
 
-    node.state = next_state
-    node.latent = latent
-    node.reward = float(reward.squeeze(0).item())
+    # 实例化子节点 (此时子节点还没有 latent，等待下一次被访问时计算)
+    # 注意：这里我们无法像 Root 那样过滤 illegal moves，这会导致树稍微变大，这是 MuZero 的代价
+    for move in all_moves:
+        node.children[move] = SearchNode(prior=float(policy[move]), state=None, latent=next_latent)
 
-    for move in legal_moves:
-        node.children[move] = SearchNode(prior=float(policy[move]), state=next_state, latent=latent)
-
-    return float(value.squeeze(0).item())
-
+    # 5. [CHANGE] 返回网络预测的 Value
+    return float(pred_value.squeeze(0).item())
 
 def _select_child(node: SearchNode, config: MCTSConfig) -> Tuple[int, SearchNode]:
     best_score = -float("inf")
     best_action = 0
     best_child = None
     total_visits = max(1, node.visit_count)
+    
     for action, child in node.children.items():
+        # [CHANGE] 这里的逻辑不变，但在隐空间中 policy 可能会对非法动作给非零分
+        # 网络训练好后，非法动作的 prior 会趋近于 0
         prior_score = config.c_puct * child.prior * np.sqrt(total_visits) / (1 + child.visit_count)
-        score = -child.value + prior_score
+        
+        # [NOTE] MuZero 中 value 可能没有归一化，通常需要 MinMaxNormalize，这里为了简化省略
+        score = child.value + prior_score
+        
         if score > best_score:
             best_score = score
             best_action = action
             best_child = child
+            
     return best_action, best_child
 
 

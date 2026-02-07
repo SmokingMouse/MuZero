@@ -16,7 +16,7 @@ class MetricEvent:
     policy_loss: float
     value_loss: float
     reward_loss: float
-    recon_loss: float
+    # recon_loss: float
 
 
 class MetricsLogger:
